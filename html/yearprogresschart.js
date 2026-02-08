@@ -91,6 +91,8 @@ function createChart(filteredData) {
     fill: true,
     tension: 0.4, // Smooth the line
     pointRadius: 0, // Remove circles for data points
+    pointHoverRadius: 6,
+    pointHitRadius: 12,
   }));
 
   // Move the current year's dataset to the end of the array so it appears on top
@@ -117,10 +119,29 @@ function createChart(filteredData) {
     data: data,
     options: {
       responsive: true,
+      interaction: {
+        mode: 'nearest',
+        intersect: false,
+      },
+      hover: {
+        mode: 'nearest',
+        intersect: false,
+      },
       plugins: {
         title: {
           display: true,
           text: 'Year Progress Chart'
+        },
+        tooltip: {
+          enabled: true,
+          mode: 'nearest',
+          intersect: false,
+          padding: 10,
+          displayColors: false,
+          callbacks: {
+            title: (items) => items.length ? `Period: ${items[0].label}` : '',
+            label: (item) => `${item.dataset.label}: ${item.formattedValue} mm`,
+          },
         }
       },
       scales: {
