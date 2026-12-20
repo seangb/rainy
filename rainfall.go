@@ -467,19 +467,12 @@ func YearProgressHandler(w http.ResponseWriter, r *http.Request) {
 	renderJSON(w, "html/yearprogress.html", yearlyProgressSlice)
 }
 
-func main() {
-	var dir, addr string
-	flag.StringVar(&dir, "dir", ".", "directory to serve /html static files from")
-	flag.StringVar(&addr, "addr", "0.0.0.0:6655", "address to listen on")
-	flag.Parse()
-
-	// Load the data once at startup so a missing or broken file is reported immediately.
-	if _, err := store.get(); err != nil {
-		log.Fatalf("Failed to load %s: %v", dataFile, err)
-	}
-
-	r := mux.NewRouter()
-	r.PathPrefix("/html").Handler(http.StripPrefix("/", http.FileServer(http.Dir(dir))))
+// newRouter returns the app's routes. Static files under /html/ are served
+// from the html directory inside dir.
+func newRouter(dir string) *mux.Router {
+	// StrictSlash redirects e.g. /monthly to /monthly/ rather than returning 404
+	r := mux.NewRouter().StrictSlash(true)
+	r.PathPrefix("/html/").Handler(http.StripPrefix("/", http.FileServer(http.Dir(dir))))
 	r.HandleFunc("/", StartHandler)
 	r.HandleFunc("/yearcomp/", YearCompHandler)
 	r.HandleFunc("/yearprogress/", YearProgressHandler)
@@ -489,8 +482,22 @@ func main() {
 	r.HandleFunc("/quartercomp/", QuarterVQuarterHandler)
 	r.HandleFunc("/halfyear/", HalfYearHandler)
 	r.HandleFunc("/halfyearcomp/", HalfYearVHalfYearHandler)
+	return r
+}
+
+func main() {
+	var dir, addr string
+	flag.StringVar(&dir, "dir", ".", "directory containing the html/ static files")
+	flag.StringVar(&addr, "addr", "0.0.0.0:6655", "address to listen on")
+	flag.Parse()
+
+	// Load the data once at startup so a missing or broken file is reported immediately.
+	if _, err := store.get(); err != nil {
+		log.Fatalf("Failed to load %s: %v", dataFile, err)
+	}
+
 	srv := &http.Server{
-		Handler: r,
+		Handler: newRouter(dir),
 		Addr:    addr,
 		// Good practice: enforce timeouts for servers you create!
 		WriteTimeout: 15 * time.Second,

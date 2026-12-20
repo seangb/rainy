@@ -5,6 +5,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -198,6 +200,61 @@ func TestPageTemplatesRender(t *testing.T) {
 			if !strings.Contains(body, want) {
 				t.Errorf("%s: output is missing %q", page, want)
 			}
+		}
+	}
+}
+
+func TestRoutes(t *testing.T) {
+	router := newRouter(".")
+	cases := []struct {
+		path     string
+		status   int
+		location string // expected redirect target, if any
+	}{
+		{"/", http.StatusOK, ""},
+		{"/monthly/", http.StatusOK, ""},
+		{"/halfyearcomp/", http.StatusOK, ""},
+		{"/monthly", http.StatusMovedPermanently, "/monthly/"},
+		{"/yearprogress", http.StatusMovedPermanently, "/yearprogress/"},
+		{"/html/rainy.css", http.StatusOK, ""},
+		{"/html/common.js", http.StatusOK, ""},
+		{"/rainfall.go", http.StatusNotFound, ""},
+		{"/nope/", http.StatusNotFound, ""},
+	}
+	for _, c := range cases {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, c.path, nil))
+		if rec.Code != c.status {
+			t.Errorf("GET %s: status %d, want %d", c.path, rec.Code, c.status)
+		}
+		if loc := rec.Header().Get("Location"); loc != c.location {
+			t.Errorf("GET %s: Location %q, want %q", c.path, loc, c.location)
+		}
+	}
+}
+
+func TestStaticFilesOnlyUnderHTML(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "html"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"html/site.css":   "body{}",
+		"htmlsecrets.txt": "not public",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	router := newRouter(dir)
+	for path, want := range map[string]int{
+		"/html/site.css":   http.StatusOK,
+		"/htmlsecrets.txt": http.StatusNotFound,
+	} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != want {
+			t.Errorf("GET %s: status %d, want %d", path, rec.Code, want)
 		}
 	}
 }

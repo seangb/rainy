@@ -20,15 +20,15 @@ Then open <http://localhost:6655>.
 | Flag    | Default        | Description                                |
 | ------- | -------------- | ------------------------------------------ |
 | `-addr` | `0.0.0.0:6655` | Address to listen on                       |
-| `-dir`  | `.`            | Directory that `/html/` static files are served from |
+| `-dir`  | `.`            | Directory containing the `html/` folder that `/html/` static files are served from |
 
 For example, to listen only on this machine: `go run . -addr 127.0.0.1:6655`.
 
 The default address listens on all network interfaces, so other devices on
 your network can open the app.
 
-The charts load Chart.js and Font Awesome from public CDNs, so the browser
-needs internet access.
+The charts load Chart.js from a public CDN, so the browser needs internet
+access.
 
 ### Pages
 
