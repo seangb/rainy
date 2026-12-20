@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -24,6 +26,9 @@ type RainfallRecord struct {
 // RainfallData represents the complete dataset
 type RainfallData struct {
 	Records []RainfallRecord `json:"records"`
+	// Years lists every year in the dataset, including years with no rain
+	// records, in ascending order.
+	Years []int `json:"-"`
 }
 
 type LabelledNumber struct {
@@ -31,24 +36,15 @@ type LabelledNumber struct {
 	TotalMM float64
 }
 
-type PeriodTotals struct {
-	Periods []LabelledNumber
-}
-
 // AverageComparison represents a comparison of average rainfall over a period with a specific average value
 // This can be used to compare the average rainfall for a specific month or year against a known average
 type AverageComparison struct {
-	Period    string // e.g., "Jan", "2023"
+	Period    string // e.g., "01", "Q1", "H1"
 	Average   float64
-	LastTotal float64 // The value to compare against, e.g., last month
-}
-
-type ComparisonPeriodTotals struct {
-	Periods []AverageComparison
+	LastTotal float64 // Total for the most recent occurrence of the period (possibly still in progress)
 }
 
 var dataFile = "rainfall_data.json"
-var rainfallData *RainfallData
 
 // Custom unmarshaling to handle the nested JSON structure
 func (rd *RainfallData) UnmarshalJSON(data []byte) error {
@@ -64,8 +60,14 @@ func (rd *RainfallData) UnmarshalJSON(data []byte) error {
 
 	// Convert to our flat structure
 	rd.Records = make([]RainfallRecord, 0)
+	years := make(map[int]struct{})
 
-	for _, yearRecords := range yearData {
+	for yearKey, yearRecords := range yearData {
+		if year, err := strconv.Atoi(yearKey); err == nil {
+			years[year] = struct{}{}
+		} else {
+			log.Printf("Warning: ignoring non-numeric year key %q", yearKey)
+		}
 		for _, record := range yearRecords {
 			// Parse the date string
 			date, err := time.Parse("2006-01-02", record.Date)
@@ -78,8 +80,15 @@ func (rd *RainfallData) UnmarshalJSON(data []byte) error {
 				Date:       date,
 				RainfallMM: record.RainfallMM,
 			})
+			years[date.Year()] = struct{}{}
 		}
 	}
+
+	rd.Years = make([]int, 0, len(years))
+	for year := range years {
+		rd.Years = append(rd.Years, year)
+	}
+	sort.Ints(rd.Years)
 	return nil
 }
 
@@ -97,201 +106,209 @@ func readJSONFile(filename string) (*RainfallData, error) {
 	return &rainfallData, nil
 }
 
-func StartHandler(w http.ResponseWriter, r *http.Request) {
-	// Read the JSON file to get all years (including those with no rainfall)
-	jsonData, err := os.ReadFile(dataFile)
+// dataStore holds the loaded dataset and reloads it when the file changes.
+// The *RainfallData it returns is never modified afterwards, so handlers can
+// read it concurrently without locking.
+type dataStore struct {
+	mu      sync.Mutex
+	path    string
+	modTime time.Time
+	data    *RainfallData
+}
+
+var store = &dataStore{path: dataFile}
+
+func (s *dataStore) get() (*RainfallData, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	info, err := os.Stat(s.path)
 	if err != nil {
-		http.Error(w, "Failed to read data file", http.StatusInternalServerError)
-		return
+		if s.data != nil {
+			log.Printf("Warning: cannot stat %s, serving previously loaded data: %v", s.path, err)
+			return s.data, nil
+		}
+		return nil, fmt.Errorf("error reading JSON file: %w", err)
+	}
+	if s.data != nil && info.ModTime().Equal(s.modTime) {
+		return s.data, nil
 	}
 
-	// Parse JSON to get all years
-	var yearData map[string][]struct {
-		Date       string  `json:"date"`
-		RainfallMM float64 `json:"rainfall_mm"`
-	}
-	if err := json.Unmarshal(jsonData, &yearData); err != nil {
-		http.Error(w, "Failed to parse JSON", http.StatusInternalServerError)
-		return
-	}
-
-	// Read and parse the rainfall data
-	rainfallData, _ = readJSONFile(dataFile)
-	// Print summary
-	fmt.Printf("Loaded %d rainfall records\n", len(rainfallData.Records))
-
-	// Get the set of yearly rainfall totals
-	yearlyTotals := make(map[string]float64)
-
-	// Initialize all years from the JSON (including those with 0 rainfall)
-	for year := range yearData {
-		yearlyTotals[year] = 0.0
-	}
-
-	// Now sum up the actual rainfall for each year
-	for _, record := range rainfallData.Records {
-		year := strconv.Itoa(record.Date.Year())
-		yearlyTotals[year] += record.RainfallMM
-	}
-
-	// Convert the map to a slice for sorting
-	yearlyTotalsSlice := make([]LabelledNumber, 0, len(yearlyTotals))
-	for year, total := range yearlyTotals {
-		yearlyTotalsSlice = append(yearlyTotalsSlice, LabelledNumber{
-			Period:  year,
-			TotalMM: total,
-		})
-	}
-	// Sort the slice by year
-	sort.Slice(yearlyTotalsSlice, func(i, j int) bool {
-		return yearlyTotalsSlice[i].Period < yearlyTotalsSlice[j].Period
-	})
-	// Create the PeriodTotals struct to pass to the template
-	yearlyTotalsStruct := PeriodTotals{
-		Periods: yearlyTotalsSlice,
-	}
-	t, _ := template.ParseFiles("html/index.html")
-	yearlyTotalsJSON, err := json.Marshal(yearlyTotalsStruct.Periods)
+	data, err := readJSONFile(s.path)
 	if err != nil {
-		http.Error(w, "Failed to marshal yearly totals", http.StatusInternalServerError)
+		if s.data != nil {
+			log.Printf("Warning: reload of %s failed, serving previously loaded data: %v", s.path, err)
+			return s.data, nil
+		}
+		return nil, err
+	}
+	s.data = data
+	s.modTime = info.ModTime()
+	log.Printf("Loaded %d rainfall records covering %d years", len(data.Records), len(data.Years))
+	return data, nil
+}
+
+// loadData fetches the dataset, writing a 500 response if it is unavailable.
+func loadData(w http.ResponseWriter) (*RainfallData, bool) {
+	data, err := store.get()
+	if err != nil {
+		log.Printf("Error loading rainfall data: %v", err)
+		http.Error(w, "Failed to load rainfall data", http.StatusInternalServerError)
+		return nil, false
+	}
+	return data, true
+}
+
+// renderJSON marshals payload to JSON and renders it into the named template
+// as .Data. The page is rendered into a buffer first so that any error can
+// still be reported with a 500 status.
+func renderJSON(w http.ResponseWriter, templateFile string, payload any) {
+	payloadJSON, err := json.Marshal(payload)
+	if err != nil {
+		log.Printf("Error marshalling data for %s: %v", templateFile, err)
+		http.Error(w, "Failed to encode data", http.StatusInternalServerError)
 		return
 	}
-	data := struct {
-		Yearly template.JS
-	}{
-		Yearly: template.JS(yearlyTotalsJSON),
-	}
-	fmt.Printf("Rendering template with %d yearly totals\n", len(yearlyTotalsStruct.Periods))
-	if t == nil {
+	t, err := template.ParseFiles(templateFile)
+	if err != nil {
+		log.Printf("Error parsing template %s: %v", templateFile, err)
 		http.Error(w, "Failed to parse template", http.StatusInternalServerError)
 		return
 	}
-	t.Execute(w, data)
-}
-
-// MonthlyData handles the request for monthly rainfall data.
-// It calculates the average rainfall per month and compares it with the last 12 months' totals.
-// It then renders the results in a template.
-// The monthly totals are calculated by aggregating the rainfall data by month and year.
-// It also calculates the average rainfall for each month and compares it with the last 12 months
-func MonthlyData(w http.ResponseWriter, r *http.Request) {
-	// Read and parse the JSON data
-	if rainfallData == nil {
-		rainfallData, _ = readJSONFile(dataFile)
-	}
-	// Get the set of monthly rainfall totals
-	monthlyTotals := make(map[string]float64)
-	last12Months := make(map[string]float64)
-	for _, record := range rainfallData.Records {
-		monthKey := record.Date.Format("01") // Format as MM
-		if _, exists := monthlyTotals[monthKey]; !exists {
-			monthlyTotals[monthKey] = record.RainfallMM
-		} else {
-			monthlyTotals[monthKey] += record.RainfallMM
-		}
-		// Check if the month is in the last 12 months
-		if record.Date.Year() == time.Now().Year() && record.Date.Month() == time.Now().Month() {
-			if _, exists := last12Months[monthKey]; !exists {
-				last12Months[monthKey] = record.RainfallMM
-			} else {
-				last12Months[monthKey] += record.RainfallMM
-			}
-		} else if record.Date.After(time.Now().AddDate(0, -12, 0)) && record.Date.Month() != time.Now().Month() {
-			if _, exists := last12Months[monthKey]; !exists {
-				last12Months[monthKey] = record.RainfallMM
-			} else {
-				last12Months[monthKey] += record.RainfallMM
-			}
-		}
-	}
-	monthlyAverages := make(map[string]AverageComparison)
-	// Calculate the average rainfall per month
-	// Count the number of unique years for each month to get the number of month totals
-	monthlyCounts := make(map[string]int)
-	yearsSeen := make(map[string]map[int]struct{})
-	// Get a map of the previous 12 months inclusive in format "2025-06"
-	for _, record := range rainfallData.Records {
-		monthKey := record.Date.Format("01") // Format as MM
-		year := record.Date.Year()
-		if yearsSeen[monthKey] == nil {
-			yearsSeen[monthKey] = make(map[int]struct{})
-		}
-		yearsSeen[monthKey][year] = struct{}{}
-	}
-	for month, years := range yearsSeen {
-		monthlyCounts[month] = len(years)
-	}
-	for month, total := range monthlyTotals {
-		if count, exists := monthlyCounts[month]; exists {
-			ac := AverageComparison{Period: month, Average: total / float64(count), LastTotal: last12Months[month]} // Initialize LastTotal to 0.0
-			// You may want to adjust the logic here for LastTotal as needed
-			// For now, just set LastTotal to total for demonstration
-			monthlyAverages[month] = ac
-		} else {
-			monthlyAverages[month] = AverageComparison{Period: month, Average: 0.0} // No data for this month
-		}
-	}
-	// Print the monthly averages
-	fmt.Println("\nAverage rainfall per month:")
-	for month, average := range monthlyAverages {
-		fmt.Printf("%s: %.1fmm vs %.1fmm\n", month, average.Average, average.LastTotal)
-	}
-
-	monthlyAveragesSlice := make([]AverageComparison, 0, len(monthlyAverages))
-	for month, comparisonNos := range monthlyAverages {
-		monthlyAveragesSlice = append(monthlyAveragesSlice, AverageComparison{
-			Period:    month,
-			Average:   comparisonNos.Average,
-			LastTotal: comparisonNos.LastTotal,
-		})
-	}
-	// Sort the slice by month
-	sort.Slice(monthlyAveragesSlice, func(i, j int) bool {
-		return monthlyAveragesSlice[i].Period < monthlyAveragesSlice[j].Period
-	})
-	// Create the PeriodTotals struct to pass to the template
-	monthlyAveragesStruct := ComparisonPeriodTotals{
-		Periods: monthlyAveragesSlice,
-	}
-	t, _ := template.ParseFiles("html/monthly.html")
-	monthlyAveragesJSON, err := json.Marshal(monthlyAveragesStruct.Periods)
-	if err != nil {
-		http.Error(w, "Failed to marshal monthly averages", http.StatusInternalServerError)
+	var buf bytes.Buffer
+	if err := t.Execute(&buf, struct{ Data template.JS }{Data: template.JS(payloadJSON)}); err != nil {
+		log.Printf("Error executing template %s: %v", templateFile, err)
+		http.Error(w, "Failed to render page", http.StatusInternalServerError)
 		return
 	}
-	data := struct {
-		Data template.JS
-	}{
-		Data: template.JS(monthlyAveragesJSON),
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if _, err := buf.WriteTo(w); err != nil {
+		log.Printf("Error writing response for %s: %v", templateFile, err)
 	}
-	fmt.Printf("Rendering template with %d monthly totals\n", len(monthlyAveragesStruct.Periods))
-	t.Execute(w, data)
+}
+
+// yearlyTotals returns the total rainfall for every year in the dataset,
+// including years with no rain, keyed by year string.
+func yearlyTotals(data *RainfallData) []LabelledNumber {
+	totals := make(map[string]float64)
+	for _, year := range data.Years {
+		totals[strconv.Itoa(year)] = 0.0
+	}
+	for _, record := range data.Records {
+		totals[strconv.Itoa(record.Date.Year())] += record.RainfallMM
+	}
+	slice := make([]LabelledNumber, 0, len(totals))
+	for year, total := range totals {
+		slice = append(slice, LabelledNumber{Period: year, TotalMM: total})
+	}
+	return slice
+}
+
+// periodAverages groups each calendar month into a period label using bucket
+// (e.g. month -> "Q1") and, for each label, returns:
+//   - Average: the mean total over every *complete* occurrence of that period
+//     in the dataset. Years with no rain in the period count as 0mm, and the
+//     current, still-running occurrence is excluded.
+//   - LastTotal: the total for the most recent occurrence that has started,
+//     which may still be in progress.
+func periodAverages(data *RainfallData, now time.Time, bucket func(time.Month) string) []AverageComparison {
+	firstMonth := make(map[string]time.Month)
+	lastMonth := make(map[string]time.Month)
+	for m := time.January; m <= time.December; m++ {
+		label := bucket(m)
+		if _, ok := firstMonth[label]; !ok {
+			firstMonth[label] = m
+		}
+		lastMonth[label] = m
+	}
+
+	type yearPeriod struct {
+		year  int
+		label string
+	}
+	totals := make(map[yearPeriod]float64)
+	for _, record := range data.Records {
+		totals[yearPeriod{record.Date.Year(), bucket(record.Date.Month())}] += record.RainfallMM
+	}
+
+	nowYear, nowMonth := now.Year(), now.Month()
+	result := make([]AverageComparison, 0, len(firstMonth))
+	for label := range firstMonth {
+		var sum float64
+		count := 0
+		for _, year := range data.Years {
+			complete := year < nowYear || (year == nowYear && lastMonth[label] < nowMonth)
+			if !complete {
+				continue
+			}
+			sum += totals[yearPeriod{year, label}]
+			count++
+		}
+		average := 0.0
+		if count > 0 {
+			average = sum / float64(count)
+		}
+
+		latestYear := nowYear
+		if firstMonth[label] > nowMonth {
+			latestYear-- // this year's occurrence hasn't started yet
+		}
+
+		result = append(result, AverageComparison{
+			Period:    label,
+			Average:   average,
+			LastTotal: totals[yearPeriod{latestYear, label}],
+		})
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Period < result[j].Period
+	})
+	return result
+}
+
+func monthBucket(m time.Month) string {
+	return fmt.Sprintf("%02d", int(m))
+}
+
+func quarterBucket(m time.Month) string {
+	return fmt.Sprintf("Q%d", (int(m)-1)/3+1)
+}
+
+func halfYearBucket(m time.Month) string {
+	if m <= time.June {
+		return "H1"
+	}
+	return "H2"
+}
+
+func StartHandler(w http.ResponseWriter, r *http.Request) {
+	data, ok := loadData(w)
+	if !ok {
+		return
+	}
+	totals := yearlyTotals(data)
+	// Sort by year
+	sort.Slice(totals, func(i, j int) bool {
+		return totals[i].Period < totals[j].Period
+	})
+	renderJSON(w, "html/index.html", totals)
+}
+
+// MonthlyData compares the average rainfall for each calendar month with the
+// total for the most recent occurrence of that month.
+func MonthlyData(w http.ResponseWriter, r *http.Request) {
+	data, ok := loadData(w)
+	if !ok {
+		return
+	}
+	renderJSON(w, "html/monthly.html", periodAverages(data, time.Now(), monthBucket))
 }
 
 func MonthVMonthHandler(w http.ResponseWriter, r *http.Request) {
-	// This handler gets the totals for every month (YYYY-MM) and sorts them from highest to lowest so they can be compared
-	fmt.Println("MonthVMonthHandler called")
-
-	// Read the JSON file to get all years (including those with no rainfall)
-	jsonData, err := os.ReadFile(dataFile)
-	if err != nil {
-		http.Error(w, "Failed to read data file", http.StatusInternalServerError)
+	// This handler gets the totals for every month (YYYY-MM) and sorts them from lowest to highest so they can be compared
+	data, ok := loadData(w)
+	if !ok {
 		return
-	}
-
-	// Parse JSON to get all years
-	var yearData map[string][]struct {
-		Date       string  `json:"date"`
-		RainfallMM float64 `json:"rainfall_mm"`
-	}
-	if err := json.Unmarshal(jsonData, &yearData); err != nil {
-		http.Error(w, "Failed to parse JSON", http.StatusInternalServerError)
-		return
-	}
-
-	// Read and parse the JSON data
-	if rainfallData == nil {
-		rainfallData, _ = readJSONFile(dataFile)
 	}
 
 	// Get the set of monthly rainfall totals
@@ -302,26 +319,22 @@ func MonthVMonthHandler(w http.ResponseWriter, r *http.Request) {
 	currentYear := now.Year()
 	currentMonth := int(now.Month())
 
-	// Initialize all months from all years in the JSON (including those with 0 rainfall)
-	for year := range yearData {
-		yearInt, err := strconv.Atoi(year)
-		if err != nil {
-			continue
-		}
+	// Initialize all months from all years in the dataset (including those with 0 rainfall)
+	for _, year := range data.Years {
 		// Determine the last month to include for this year
 		lastMonth := 12
-		if yearInt == currentYear {
+		if year == currentYear {
 			lastMonth = currentMonth
 		}
 		// Create entries for months up to the cutoff
 		for month := 1; month <= lastMonth; month++ {
-			monthKey := fmt.Sprintf("%04d-%02d", yearInt, month)
+			monthKey := fmt.Sprintf("%04d-%02d", year, month)
 			monthlyTotals[monthKey] = 0.0
 		}
 	}
 
 	// Now sum up the actual rainfall for each month
-	for _, record := range rainfallData.Records {
+	for _, record := range data.Records {
 		monthKey := record.Date.Format("2006-01") // Format as YYYY-MM
 		monthlyTotals[monthKey] += record.RainfallMM
 	}
@@ -334,213 +347,35 @@ func MonthVMonthHandler(w http.ResponseWriter, r *http.Request) {
 			TotalMM: total,
 		})
 	}
-	// Sort the slice by total rainfall in descending order
+	// Sort the slice by total rainfall in ascending order
 	sort.Slice(monthlyTotalsSlice, func(i, j int) bool {
 		return monthlyTotalsSlice[i].TotalMM < monthlyTotalsSlice[j].TotalMM
 	})
-	// Create the PeriodTotals struct to pass to the template
-	monthlyTotalsStruct := PeriodTotals{
-		Periods: monthlyTotalsSlice,
-	}
-	t, _ := template.ParseFiles("html/monthcomp.html")
-	monthlyTotalsJSON, err := json.Marshal(monthlyTotalsStruct.Periods)
-	if err != nil {
-		http.Error(w, "Failed to marshal monthly totals", http.StatusInternalServerError)
-		return
-	}
-	data := struct {
-		Data template.JS
-	}{
-		Data: template.JS(monthlyTotalsJSON),
-	}
-	fmt.Printf("Rendering template with %d monthly totals\n", len(monthlyTotalsStruct.Periods))
-	t.Execute(w, data)
+	renderJSON(w, "html/monthcomp.html", monthlyTotalsSlice)
 }
 
-// QuarterlyData handles the request for quarterly rainfall data.
-// It calculates the average rainfall per quarter (Jan-Mar, Apr-Jun, Jul-Sep, Oct-Dec) and compares it with the last quarter's totals.
-// It then renders the results in a template.
-// The quarterly totals are calculated by aggregating the rainfall data by quarter and year.
-// It also calculates the average rainfall for each quarter and compares it with the last quarter's totals.
+// QuarterlyData compares the average rainfall for each quarter (Jan-Mar,
+// Apr-Jun, Jul-Sep, Oct-Dec) with the total for the most recent occurrence of
+// that quarter.
 func QuarterlyData(w http.ResponseWriter, r *http.Request) {
-	// Read and parse the JSON data
-	if rainfallData == nil {
-		rainfallData, _ = readJSONFile(dataFile)
-	}
-	// Get the set of quarterly rainfall totals
-	quarterlyTotals := make(map[string]float64)
-	lastQuarterTotals := make(map[string]float64)
-	q1Count := 0
-	q2Count := 0
-	q3Count := 0
-	q4Count := 0
-	for _, record := range rainfallData.Records {
-		month := record.Date.Month()
-		var quarter string
-		// Count the number of years for each quarter
-		q1Years := make(map[int]struct{})
-		q2Years := make(map[int]struct{})
-		q3Years := make(map[int]struct{})
-		q4Years := make(map[int]struct{})
-
-		for _, rec := range rainfallData.Records {
-			year := rec.Date.Year()
-			switch rec.Date.Month() {
-			case time.January, time.February, time.March:
-				q1Years[year] = struct{}{}
-			case time.April, time.May, time.June:
-				q2Years[year] = struct{}{}
-			case time.July, time.August, time.September:
-				q3Years[year] = struct{}{}
-			case time.October, time.November, time.December:
-				q4Years[year] = struct{}{}
-			}
-		}
-		q1Count = len(q1Years)
-		q2Count = len(q2Years)
-		q3Count = len(q3Years)
-		q4Count = len(q4Years)
-
-		switch month {
-		case time.January, time.February, time.March:
-			quarter = "Q1"
-		case time.April, time.May, time.June:
-			quarter = "Q2"
-		case time.July, time.August, time.September:
-			quarter = "Q3"
-		case time.October, time.November, time.December:
-			quarter = "Q4"
-		default:
-			continue // Should not happen
-		}
-		if _, exists := quarterlyTotals[quarter]; !exists {
-			quarterlyTotals[quarter] = record.RainfallMM
-		} else {
-			quarterlyTotals[quarter] += record.RainfallMM
-		}
-		// Only include the current year's total for the current quarter
-		now := time.Now()
-		currentQuarter := ""
-		switch now.Month() {
-		case time.January, time.February, time.March:
-			currentQuarter = "Q1"
-		case time.April, time.May, time.June:
-			currentQuarter = "Q2"
-		case time.July, time.August, time.September:
-			currentQuarter = "Q3"
-		case time.October, time.November, time.December:
-			currentQuarter = "Q4"
-		}
-		if quarter == currentQuarter && record.Date.Year() == now.Year() {
-			if _, exists := lastQuarterTotals[quarter]; !exists {
-				lastQuarterTotals[quarter] = record.RainfallMM
-			} else {
-				lastQuarterTotals[quarter] += record.RainfallMM
-			}
-		} else if record.Date.After(time.Now().AddDate(-1, 0, 0)) && quarter != currentQuarter {
-			if _, exists := lastQuarterTotals[quarter]; !exists {
-				lastQuarterTotals[quarter] = record.RainfallMM
-			} else {
-				lastQuarterTotals[quarter] += record.RainfallMM
-			}
-		}
-	}
-	fmt.Println("\nQuarter totals:")
-	for quarter, total := range quarterlyTotals {
-		fmt.Printf("%s: %.1fmm\n", quarter, total)
-	}
-	fmt.Println("\nLast quarter:")
-	for quarter, total := range lastQuarterTotals {
-		fmt.Printf("%s: %.1fmm\n", quarter, total)
-	}
-	quarterlyAverages := make(map[string]AverageComparison)
-	for quarter, total := range quarterlyTotals {
-		if quarter == "Q1" {
-			ac := AverageComparison{Period: quarter, Average: total / float64(q1Count), LastTotal: lastQuarterTotals[quarter]}
-			quarterlyAverages[quarter] = ac
-			continue
-		}
-		if quarter == "Q2" {
-			ac := AverageComparison{Period: quarter, Average: total / float64(q2Count), LastTotal: lastQuarterTotals[quarter]}
-			quarterlyAverages[quarter] = ac
-			continue
-		}
-		if quarter == "Q3" {
-			ac := AverageComparison{Period: quarter, Average: total / float64(q3Count), LastTotal: lastQuarterTotals[quarter]}
-			quarterlyAverages[quarter] = ac
-			continue
-		}
-		if quarter == "Q4" {
-			ac := AverageComparison{Period: quarter, Average: total / float64(q4Count), LastTotal: lastQuarterTotals[quarter]}
-			quarterlyAverages[quarter] = ac
-			continue
-		}
-	}
-	fmt.Println("\nAverage rainfall per quarter:")
-	for quarter, average := range quarterlyAverages {
-		fmt.Printf("%s: %.1fmm vs %.1fmm\n", quarter, average.Average, average.LastTotal)
-	}
-
-	quarterlyAveragesSlice := make([]AverageComparison, 0, len(quarterlyAverages))
-	for quarter, comparisonNos := range quarterlyAverages {
-		quarterlyAveragesSlice = append(quarterlyAveragesSlice, AverageComparison{
-			Period:    quarter,
-			Average:   comparisonNos.Average,
-			LastTotal: comparisonNos.LastTotal,
-		})
-	}
-	// Sort the slice by quarter
-	sort.Slice(quarterlyAveragesSlice, func(i, j int) bool {
-		return quarterlyAveragesSlice[i].Period < quarterlyAveragesSlice[j].Period
-	})
-	// Create the PeriodTotals struct to pass to the template
-	quarterlyAveragesStruct := ComparisonPeriodTotals{
-		Periods: quarterlyAveragesSlice,
-	}
-	t, _ := template.ParseFiles("html/quarterly.html")
-	quarterlyAveragesJSON, err := json.Marshal(quarterlyAveragesStruct.Periods)
-	if err != nil {
-		http.Error(w, "Failed to marshal quarterly averages", http.StatusInternalServerError)
+	data, ok := loadData(w)
+	if !ok {
 		return
 	}
-	data := struct {
-		Data template.JS
-	}{
-		Data: template.JS(quarterlyAveragesJSON),
-	}
-	fmt.Printf("Rendering template with %d quarterly averages\n", len(quarterlyAveragesStruct.Periods))
-	t.Execute(w, data)
+	renderJSON(w, "html/quarterly.html", periodAverages(data, time.Now(), quarterBucket))
 }
 
-// This handler gets the totals for every quarter (2004-Q1, 2004-Q2 etc.) and sorts them from highest to lowest so they can be compared
+// This handler gets the totals for every quarter (2004-Q1, 2004-Q2 etc.) and sorts them from lowest to highest so they can be compared
 func QuarterVQuarterHandler(w http.ResponseWriter, r *http.Request) {
-	fmt.Println("QuarterVQuarterHandler called")
-	// Read and parse the JSON data
-	if rainfallData == nil {
-		rainfallData, _ = readJSONFile(dataFile)
+	data, ok := loadData(w)
+	if !ok {
+		return
 	}
 	// Get the set of quarterly rainfall totals
 	quarterlyTotals := make(map[string]float64)
-	for _, record := range rainfallData.Records {
-		year := record.Date.Year()
-		var quarter string
-		switch record.Date.Month() {
-		case time.January, time.February, time.March:
-			quarter = fmt.Sprintf("%d-Q1", year)
-		case time.April, time.May, time.June:
-			quarter = fmt.Sprintf("%d-Q2", year)
-		case time.July, time.August, time.September:
-			quarter = fmt.Sprintf("%d-Q3", year)
-		case time.October, time.November, time.December:
-			quarter = fmt.Sprintf("%d-Q4", year)
-		default:
-			continue // Should not happen
-		}
-		if _, exists := quarterlyTotals[quarter]; !exists {
-			quarterlyTotals[quarter] = record.RainfallMM
-		} else {
-			quarterlyTotals[quarter] += record.RainfallMM
-		}
+	for _, record := range data.Records {
+		quarter := fmt.Sprintf("%d-%s", record.Date.Year(), quarterBucket(record.Date.Month()))
+		quarterlyTotals[quarter] += record.RainfallMM
 	}
 	// Convert the map to a slice for sorting
 	quarterlyTotalsSlice := make([]LabelledNumber, 0, len(quarterlyTotals))
@@ -554,161 +389,30 @@ func QuarterVQuarterHandler(w http.ResponseWriter, r *http.Request) {
 	sort.Slice(quarterlyTotalsSlice, func(i, j int) bool {
 		return quarterlyTotalsSlice[i].TotalMM < quarterlyTotalsSlice[j].TotalMM
 	})
-	// Create the PeriodTotals struct to pass to the template
-	quarterlyTotalsStruct := PeriodTotals{
-		Periods: quarterlyTotalsSlice,
-	}
-	t, _ := template.ParseFiles("html/quartercomp.html")
-	quarterlyTotalsJSON, err := json.Marshal(quarterlyTotalsStruct.Periods)
-	if err != nil {
-		http.Error(w, "Failed to marshal quarterly totals", http.StatusInternalServerError)
-		return
-	}
-	data := struct {
-		Data template.JS
-	}{
-		Data: template.JS(quarterlyTotalsJSON),
-	}
-	fmt.Printf("Rendering template with %d quarterly totals\n", len(quarterlyTotalsStruct.Periods))
-	t.Execute(w, data)
+	renderJSON(w, "html/quartercomp.html", quarterlyTotalsSlice)
 }
 
-// HalfYearHandler handles the request for half-year rainfall data.
-// It calculates the average rainfall per half-year (H1: Jan-Jun, H2: Jul-Dec) and compares these averages with the last two half-yearly totals.
-// It then renders the results in a template.
+// HalfYearHandler compares the average rainfall for each half-year (H1:
+// Jan-Jun, H2: Jul-Dec) with the total for the most recent occurrence of that
+// half-year.
 func HalfYearHandler(w http.ResponseWriter, r *http.Request) {
-	// Read and parse the JSON data
-	if rainfallData == nil {
-		rainfallData, _ = readJSONFile(dataFile)
-	}
-	// Calculate the average rainfall per half-year (H1: Jan-Jun, H2: Jul-Dec) and compare with the last two half-yearly totals inclusive (i.e., the current half-year and the previous half-year).
-	halfYearTotals := make(map[string]float64)
-	lastHalfYearTotals := make(map[string]float64)
-	h1Years := make(map[int]struct{})
-	h2Years := make(map[int]struct{})
-
-	for _, record := range rainfallData.Records {
-		year := record.Date.Year()
-		month := record.Date.Month()
-		var half string
-		var currentHalf string
-		if month >= time.January && month <= time.June {
-			half = "H1"
-			h1Years[year] = struct{}{}
-		} else {
-			half = "H2"
-			h2Years[year] = struct{}{}
-		}
-		// Determine the current half-year based on the current date
-		now := time.Now()
-		if now.Month() >= time.January && now.Month() <= time.June {
-			currentHalf = "H1"
-		} else {
-			currentHalf = "H2"
-		}
-		if half == currentHalf && record.Date.Year() == now.Year() {
-			if _, exists := lastHalfYearTotals[half]; !exists {
-				lastHalfYearTotals[half] = record.RainfallMM
-			} else {
-				lastHalfYearTotals[half] += record.RainfallMM
-			}
-		} else if record.Date.After(time.Now().AddDate(0, -12, 0)) && half != currentHalf {
-			if _, exists := lastHalfYearTotals[half]; !exists {
-				lastHalfYearTotals[half] = record.RainfallMM
-			} else {
-				lastHalfYearTotals[half] += record.RainfallMM
-			}
-		}
-		if _, exists := halfYearTotals[half]; !exists {
-			halfYearTotals[half] = record.RainfallMM
-		} else {
-			halfYearTotals[half] += record.RainfallMM
-		}
-	}
-	// Print the half-year totals
-	fmt.Println("\nHalf-year totals:")
-	for half, total := range halfYearTotals {
-		fmt.Printf("%s: %.1fmm\n", half, total)
-	}
-	fmt.Println("\nLast half-year totals:")
-	for half, total := range lastHalfYearTotals {
-		fmt.Printf("%s: %.1fmm\n", half, total)
-	}
-	h1Count := len(h1Years)
-	h2Count := len(h2Years)
-
-	halfYearAverages := make(map[string]AverageComparison)
-	for half, total := range halfYearTotals {
-		var count int
-		if half == "H1" {
-			count = h1Count
-		} else {
-			count = h2Count
-		}
-		ac := AverageComparison{
-			Period:    half,
-			Average:   total / float64(count),
-			LastTotal: lastHalfYearTotals[half],
-		}
-		halfYearAverages[half] = ac
-	}
-
-	fmt.Println("\nAverage rainfall per half-year:")
-	for half, average := range halfYearAverages {
-		fmt.Printf("%s: %.1fmm vs %.1fmm\n", half, average.Average, average.LastTotal)
-	}
-
-	halfYearAveragesSlice := make([]AverageComparison, 0, len(halfYearAverages))
-	for half, comparisonNos := range halfYearAverages {
-		halfYearAveragesSlice = append(halfYearAveragesSlice, AverageComparison{
-			Period:    half,
-			Average:   comparisonNos.Average,
-			LastTotal: comparisonNos.LastTotal,
-		})
-	}
-	// Sort the slice by H1, H2
-	sort.Slice(halfYearAveragesSlice, func(i, j int) bool {
-		return halfYearAveragesSlice[i].Period < halfYearAveragesSlice[j].Period
-	})
-
-	halfYearAveragesStruct := ComparisonPeriodTotals{
-		Periods: halfYearAveragesSlice,
-	}
-	t, _ := template.ParseFiles("html/halfyear.html")
-	halfYearAveragesJSON, err := json.Marshal(halfYearAveragesStruct.Periods)
-	if err != nil {
-		http.Error(w, "Failed to marshal half-year averages", http.StatusInternalServerError)
+	data, ok := loadData(w)
+	if !ok {
 		return
 	}
-	data := struct {
-		Data template.JS
-	}{
-		Data: template.JS(halfYearAveragesJSON),
-	}
-	fmt.Printf("Rendering template with %d half-year averages\n", len(halfYearAveragesStruct.Periods))
-	t.Execute(w, data)
+	renderJSON(w, "html/halfyear.html", periodAverages(data, time.Now(), halfYearBucket))
 }
 
 // HalfYearVHalfYearHandler handles the request for comparing half-year rainfall totals (e.g., 2022-H1, 2022-H2, etc.) sorted by total rainfall.
 func HalfYearVHalfYearHandler(w http.ResponseWriter, r *http.Request) {
-	fmt.Println("HalfYearVHalfYearHandler called")
-	// Read and parse the JSON data
-	if rainfallData == nil {
-		rainfallData, _ = readJSONFile(dataFile)
+	data, ok := loadData(w)
+	if !ok {
+		return
 	}
 	// Aggregate rainfall by half-year (H1: Jan-Jun, H2: Jul-Dec) for each year
 	halfYearTotals := make(map[string]float64)
-	for _, record := range rainfallData.Records {
-		year := record.Date.Year()
-		var half string
-		switch record.Date.Month() {
-		case time.January, time.February, time.March, time.April, time.May, time.June:
-			half = fmt.Sprintf("%d-H1", year)
-		case time.July, time.August, time.September, time.October, time.November, time.December:
-			half = fmt.Sprintf("%d-H2", year)
-		default:
-			continue // Should not happen
-		}
+	for _, record := range data.Records {
+		half := fmt.Sprintf("%d-%s", record.Date.Year(), halfYearBucket(record.Date.Month()))
 		halfYearTotals[half] += record.RainfallMM
 	}
 	// Convert the map to a slice for sorting
@@ -723,89 +427,20 @@ func HalfYearVHalfYearHandler(w http.ResponseWriter, r *http.Request) {
 	sort.Slice(halfYearTotalsSlice, func(i, j int) bool {
 		return halfYearTotalsSlice[i].TotalMM < halfYearTotalsSlice[j].TotalMM
 	})
-	// Create the PeriodTotals struct to pass to the template
-	halfYearTotalsStruct := PeriodTotals{
-		Periods: halfYearTotalsSlice,
-	}
-	t, _ := template.ParseFiles("html/halfyearcomp.html")
-	halfYearTotalsJSON, err := json.Marshal(halfYearTotalsStruct.Periods)
-	if err != nil {
-		http.Error(w, "Failed to marshal half-year totals", http.StatusInternalServerError)
-		return
-	}
-	data := struct {
-		Data template.JS
-	}{
-		Data: template.JS(halfYearTotalsJSON),
-	}
-	fmt.Printf("Rendering template with %d half-year totals\n", len(halfYearTotalsStruct.Periods))
-	t.Execute(w, data)
+	renderJSON(w, "html/halfyearcomp.html", halfYearTotalsSlice)
 }
 
 func YearCompHandler(w http.ResponseWriter, r *http.Request) {
-	// Read the JSON file to get all years (including those with no rainfall)
-	jsonData, err := os.ReadFile(dataFile)
-	if err != nil {
-		http.Error(w, "Failed to read data file", http.StatusInternalServerError)
+	data, ok := loadData(w)
+	if !ok {
 		return
 	}
-
-	// Parse JSON to get all years
-	var yearData map[string][]struct {
-		Date       string  `json:"date"`
-		RainfallMM float64 `json:"rainfall_mm"`
-	}
-	if err := json.Unmarshal(jsonData, &yearData); err != nil {
-		http.Error(w, "Failed to parse JSON", http.StatusInternalServerError)
-		return
-	}
-
-	// Read and parse the JSON data
-	if rainfallData == nil {
-		rainfallData, _ = readJSONFile(dataFile)
-	}
-	// Get the set of yearly rainfall totals
-	yearlyTotals := make(map[string]float64)
-
-	// Initialize all years from the JSON (including those with 0 rainfall)
-	for year := range yearData {
-		yearlyTotals[year] = 0.0
-	}
-
-	// Now sum up the actual rainfall for each year
-	for _, record := range rainfallData.Records {
-		year := strconv.Itoa(record.Date.Year())
-		yearlyTotals[year] += record.RainfallMM
-	}
-
-	// Convert the map to a slice for sorting
-	yearlyTotalsSlice := make([]LabelledNumber, 0, len(yearlyTotals))
-	for year, total := range yearlyTotals {
-		yearlyTotalsSlice = append(yearlyTotalsSlice, LabelledNumber{
-			Period:  year,
-			TotalMM: total,
-		})
-	}
+	totals := yearlyTotals(data)
 	// Sort the slice by total rainfall in ascending order
-	sort.Slice(yearlyTotalsSlice, func(i, j int) bool {
-		return yearlyTotalsSlice[i].TotalMM < yearlyTotalsSlice[j].TotalMM
+	sort.Slice(totals, func(i, j int) bool {
+		return totals[i].TotalMM < totals[j].TotalMM
 	})
-	yearlyTotalsStruct := PeriodTotals{
-		Periods: yearlyTotalsSlice,
-	}
-	t, _ := template.ParseFiles("html/yearcomp.html")
-	yearlyTotalsJSON, err := json.Marshal(yearlyTotalsStruct.Periods)
-	if err != nil {
-		http.Error(w, "Failed to marshal yearly totals", http.StatusInternalServerError)
-		return
-	}
-	data := struct {
-		Data template.JS
-	}{
-		Data: template.JS(yearlyTotalsJSON),
-	}
-	fmt.Printf("Rendering template with %d yearly totals\n", len(yearlyTotalsStruct.Periods))
-	t.Execute(w, data)
+	renderJSON(w, "html/yearcomp.html", totals)
 }
 
 // YearDailyRunningTotals holds the running daily totals for a year
@@ -820,46 +455,35 @@ func isLeapYear(year int) bool {
 }
 
 func YearProgressHandler(w http.ResponseWriter, r *http.Request) {
-	// Read and parse the JSON data
-	if rainfallData == nil {
-		rainfallData, _ = readJSONFile(dataFile)
+	data, ok := loadData(w)
+	if !ok {
+		return
 	}
-	// Map: year -> sorted slice of RainfallRecord
-	yearRecords := make(map[int][]RainfallRecord)
-	for _, record := range rainfallData.Records {
+	// Map: year -> date string -> rainfall
+	rainByYear := make(map[int]map[string]float64)
+	for _, record := range data.Records {
 		year := record.Date.Year()
-		yearRecords[year] = append(yearRecords[year], record)
+		if rainByYear[year] == nil {
+			rainByYear[year] = make(map[string]float64)
+		}
+		rainByYear[year][record.Date.Format("2006-01-02")] += record.RainfallMM
 	}
-	// For each year, sort by date and compute running total
-	var yearlyProgressSlice []YearDailyRunningTotals
-	for year, records := range yearRecords {
-		sort.Slice(records, func(i, j int) bool {
-			return records[i].Date.Before(records[j].Date)
-		})
+	now := time.Now()
+	// For each year, compute the running total from 1 Jan up to today's day-of-year
+	yearlyProgressSlice := make([]YearDailyRunningTotals, 0, len(rainByYear))
+	for year, rainByDate := range rainByYear {
 		var runningTotal float64
 		var totals []LabelledNumber
 
-		// Build a map of date string to rainfall for quick lookup
-		rainByDate := make(map[string]float64)
-		for _, rec := range records {
-			dateStr := rec.Date.Format("2006-01-02")
-			rainByDate[dateStr] = rec.RainfallMM
-		}
-
-		// Find the first and last date for the year
 		startDate := time.Date(year, time.January, 1, 0, 0, 0, 0, time.UTC)
-		endDate := time.Date(year, time.Now().Month(), time.Now().Day(), 0, 0, 0, 0, time.UTC)
+		endDate := time.Date(year, now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 		// Handle leap year edge case for Feb 29
-		if time.Now().Month() == time.February && time.Now().Day() == 29 {
-			if !isLeapYear(year) {
-				endDate = time.Date(year, time.February, 28, 0, 0, 0, 0, time.UTC)
-			}
+		if now.Month() == time.February && now.Day() == 29 && !isLeapYear(year) {
+			endDate = time.Date(year, time.February, 28, 0, 0, 0, 0, time.UTC)
 		}
 
 		for d := startDate; !d.After(endDate); d = d.AddDate(0, 0, 1) {
-			dateStr := d.Format("2006-01-02")
-			rain := rainByDate[dateStr]
-			runningTotal += rain
+			runningTotal += rainByDate[d.Format("2006-01-02")]
 			totals = append(totals, LabelledNumber{
 				Period:  d.Format("01-02"), // MM-DD
 				TotalMM: runningTotal,
@@ -875,48 +499,20 @@ func YearProgressHandler(w http.ResponseWriter, r *http.Request) {
 	sort.Slice(yearlyProgressSlice, func(i, j int) bool {
 		return yearlyProgressSlice[i].Year < yearlyProgressSlice[j].Year
 	})
-	yearlyProgressStruct := struct {
-		Years []YearDailyRunningTotals
-	}{
-		Years: yearlyProgressSlice,
-	}
-	t, err := template.ParseFiles("html/yearprogress.html")
-	if err != nil {
-		http.Error(w, "Failed to parse template", http.StatusInternalServerError)
-		return
-	}
-	yearlyProgressJSON, err := json.Marshal(yearlyProgressStruct.Years)
-	if err != nil {
-		http.Error(w, "Failed to marshal yearly progress", http.StatusInternalServerError)
-		return
-	}
-	data := struct {
-		Data template.JS
-	}{
-		Data: template.JS(yearlyProgressJSON),
-	}
-	fmt.Printf("Rendering template with %d years of daily running totals\n", len(yearlyProgressStruct.Years))
-	// Print actual data for 2025
-	// fmt.Println("2025 daily rainfall:")
-	// for _, yearTotals := range yearlyProgressStruct.Years {
-	// 	if yearTotals.Year == 2025 {
-	// 		for _, daily := range yearTotals.Totals {
-	// 			fmt.Printf("%s: %.1fmm\n", daily.Period, daily.TotalMM)
-	// 		}
-	// 	}
-	// }
-	err = t.Execute(w, data)
-	if err != nil {
-		http.Error(w, "Failed to execute template", http.StatusInternalServerError)
-		return
-	}
+	renderJSON(w, "html/yearprogress.html", yearlyProgressSlice)
 }
 
 func main() {
-	fmt.Printf("Starting server at port 6655\n")
-	var dir string
-	flag.StringVar(&dir, "dir", ".", "")
+	var dir, addr string
+	flag.StringVar(&dir, "dir", ".", "directory to serve /html static files from")
+	flag.StringVar(&addr, "addr", "0.0.0.0:6655", "address to listen on")
 	flag.Parse()
+
+	// Load the data once at startup so a missing or broken file is reported immediately.
+	if _, err := store.get(); err != nil {
+		log.Fatalf("Failed to load %s: %v", dataFile, err)
+	}
+
 	r := mux.NewRouter()
 	r.PathPrefix("/html").Handler(http.StripPrefix("/", http.FileServer(http.Dir(dir))))
 	r.HandleFunc("/", StartHandler)
@@ -930,10 +526,11 @@ func main() {
 	r.HandleFunc("/halfyearcomp/", HalfYearVHalfYearHandler)
 	srv := &http.Server{
 		Handler: r,
-		Addr:    "0.0.0.0:6655",
+		Addr:    addr,
 		// Good practice: enforce timeouts for servers you create!
 		WriteTimeout: 15 * time.Second,
 		ReadTimeout:  15 * time.Second,
 	}
+	log.Printf("Starting server at %s", addr)
 	log.Fatal(srv.ListenAndServe())
 }

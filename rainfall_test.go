@@ -1,0 +1,125 @@
+package main
+
+import (
+	"encoding/json"
+	"math"
+	"testing"
+	"time"
+)
+
+func mustParse(t *testing.T, raw string) *RainfallData {
+	t.Helper()
+	var d RainfallData
+	if err := json.Unmarshal([]byte(raw), &d); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	return &d
+}
+
+func byPeriod(acs []AverageComparison) map[string]AverageComparison {
+	m := make(map[string]AverageComparison, len(acs))
+	for _, ac := range acs {
+		m[ac.Period] = ac
+	}
+	return m
+}
+
+func approx(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
+
+// 2020: Jan 30mm, Feb 10mm, Nov 6mm
+// 2021: no rain at all (present as an empty year)
+// 2022: Jan 12mm, Feb 5mm (and "now" is mid-February 2022)
+const testData = `{
+  "2020": [
+    {"date": "2020-01-05", "rainfall_mm": 20},
+    {"date": "2020-01-06", "rainfall_mm": 10},
+    {"date": "2020-02-01", "rainfall_mm": 10},
+    {"date": "2020-11-01", "rainfall_mm": 6}
+  ],
+  "2021": [],
+  "2022": [
+    {"date": "2022-01-10", "rainfall_mm": 12},
+    {"date": "2022-02-03", "rainfall_mm": 5}
+  ]
+}`
+
+var testNow = time.Date(2022, time.February, 15, 12, 0, 0, 0, time.UTC)
+
+func TestUnmarshalKeepsEmptyYears(t *testing.T) {
+	d := mustParse(t, testData)
+	want := []int{2020, 2021, 2022}
+	if len(d.Years) != len(want) {
+		t.Fatalf("Years = %v, want %v", d.Years, want)
+	}
+	for i := range want {
+		if d.Years[i] != want[i] {
+			t.Fatalf("Years = %v, want %v", d.Years, want)
+		}
+	}
+	if len(d.Records) != 6 {
+		t.Fatalf("got %d records, want 6", len(d.Records))
+	}
+}
+
+func TestMonthlyAverages(t *testing.T) {
+	got := byPeriod(periodAverages(mustParse(t, testData), testNow, monthBucket))
+	if len(got) != 12 {
+		t.Fatalf("got %d months, want 12", len(got))
+	}
+	cases := []struct {
+		period         string
+		avg, lastTotal float64
+	}{
+		// Jan 2022 is complete, and dry 2021 counts as 0: (30+0+12)/3
+		{"01", 14, 12},
+		// Feb 2022 is in progress so excluded from the average: (10+0)/2
+		{"02", 5, 5},
+		// Nov: (6+0)/2; most recent November is 2021 (dry)
+		{"11", 3, 0},
+		// Never rained in March
+		{"03", 0, 0},
+	}
+	for _, c := range cases {
+		ac := got[c.period]
+		if !approx(ac.Average, c.avg) || !approx(ac.LastTotal, c.lastTotal) {
+			t.Errorf("%s: got avg=%v last=%v, want avg=%v last=%v",
+				c.period, ac.Average, ac.LastTotal, c.avg, c.lastTotal)
+		}
+	}
+}
+
+func TestQuarterlyAverages(t *testing.T) {
+	got := byPeriod(periodAverages(mustParse(t, testData), testNow, quarterBucket))
+	if len(got) != 4 {
+		t.Fatalf("got %d quarters, want 4", len(got))
+	}
+	// Q1 2022 is in progress: average over 2020 and 2021 = (40+0)/2
+	if ac := got["Q1"]; !approx(ac.Average, 20) || !approx(ac.LastTotal, 17) {
+		t.Errorf("Q1: got %+v, want avg=20 last=17", ac)
+	}
+	// Q4: (6+0)/2; most recent Q4 is 2021
+	if ac := got["Q4"]; !approx(ac.Average, 3) || !approx(ac.LastTotal, 0) {
+		t.Errorf("Q4: got %+v, want avg=3 last=0", ac)
+	}
+}
+
+func TestHalfYearAverages(t *testing.T) {
+	got := byPeriod(periodAverages(mustParse(t, testData), testNow, halfYearBucket))
+	if ac := got["H1"]; !approx(ac.Average, 20) || !approx(ac.LastTotal, 17) {
+		t.Errorf("H1: got %+v, want avg=20 last=17", ac)
+	}
+	if ac := got["H2"]; !approx(ac.Average, 3) || !approx(ac.LastTotal, 0) {
+		t.Errorf("H2: got %+v, want avg=3 last=0", ac)
+	}
+}
+
+func TestPeriodCompleteAtYearEnd(t *testing.T) {
+	// In December, Q4 of the current year is still running and must be excluded.
+	now := time.Date(2020, time.December, 20, 0, 0, 0, 0, time.UTC)
+	d := mustParse(t, `{"2019": [{"date": "2019-10-01", "rainfall_mm": 8}],
+	                    "2020": [{"date": "2020-12-01", "rainfall_mm": 2}]}`)
+	got := byPeriod(periodAverages(d, now, quarterBucket))
+	if ac := got["Q4"]; !approx(ac.Average, 8) || !approx(ac.LastTotal, 2) {
+		t.Errorf("Q4: got %+v, want avg=8 last=2", ac)
+	}
+}
