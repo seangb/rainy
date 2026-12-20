@@ -46,6 +46,9 @@ type AverageComparison struct {
 
 var dataFile = "rainfall_data.json"
 
+// layoutTemplate is the page layout shared by every page template in html/.
+const layoutTemplate = "html/layout.html"
+
 // Custom unmarshaling to handle the nested JSON structure
 func (rd *RainfallData) UnmarshalJSON(data []byte) error {
 	// First unmarshal into a map to handle the year-based structure
@@ -169,14 +172,15 @@ func renderJSON(w http.ResponseWriter, templateFile string, payload any) {
 		http.Error(w, "Failed to encode data", http.StatusInternalServerError)
 		return
 	}
-	t, err := template.ParseFiles(templateFile)
+	// Each page template defines "title" and "scripts" blocks for the shared layout
+	t, err := template.ParseFiles(layoutTemplate, templateFile)
 	if err != nil {
 		log.Printf("Error parsing template %s: %v", templateFile, err)
 		http.Error(w, "Failed to parse template", http.StatusInternalServerError)
 		return
 	}
 	var buf bytes.Buffer
-	if err := t.Execute(&buf, struct{ Data template.JS }{Data: template.JS(payloadJSON)}); err != nil {
+	if err := t.ExecuteTemplate(&buf, "layout", struct{ Data template.JS }{Data: template.JS(payloadJSON)}); err != nil {
 		log.Printf("Error executing template %s: %v", templateFile, err)
 		http.Error(w, "Failed to render page", http.StatusInternalServerError)
 		return

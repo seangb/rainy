@@ -3,6 +3,9 @@ package main
 import (
 	"encoding/json"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -163,5 +166,38 @@ func TestPeriodTotalsMonthLabels(t *testing.T) {
 	last := got[len(got)-1]
 	if last.Period != "2020-01" || !approx(last.TotalMM, 30) {
 		t.Errorf("wettest month = %+v, want 2020-01 30mm", last)
+	}
+}
+
+func TestPageTemplatesRender(t *testing.T) {
+	pages := map[string]string{
+		"html/index.html":        "/html/yearchart.js",
+		"html/yearcomp.html":     "/html/yearcomp.js",
+		"html/yearprogress.html": "/html/yearprogresschart.js",
+		"html/monthly.html":      "/html/averagechart.js",
+		"html/quarterly.html":    "/html/averagechart.js",
+		"html/halfyear.html":     "/html/averagechart.js",
+		"html/monthcomp.html":    `/html/comparisonchart.js" data-period="month"`,
+		"html/quartercomp.html":  `/html/comparisonchart.js" data-period="quarter"`,
+		"html/halfyearcomp.html": `/html/comparisonchart.js" data-period="halfyear"`,
+	}
+	for page, script := range pages {
+		rec := httptest.NewRecorder()
+		renderJSON(rec, page, []LabelledNumber{{Period: "2024", TotalMM: 1.5}})
+		body := rec.Body.String()
+		if rec.Code != http.StatusOK {
+			t.Errorf("%s: status %d: %s", page, rec.Code, body)
+			continue
+		}
+		for _, want := range []string{
+			`<nav>`,
+			`<pre id="chart-data" hidden>[{&#34;Period&#34;:&#34;2024&#34;,&#34;TotalMM&#34;:1.5}]</pre>`,
+			`<canvas id="chart">`,
+			script,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s: output is missing %q", page, want)
+			}
+		}
 	}
 }

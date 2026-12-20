@@ -1,0 +1,36 @@
+{{define "layout"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{template "title"}} – Rainy App</title>
+    <link rel="stylesheet" href="/html/rainy.css">
+    <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.min.js"
+            integrity="sha384-15+MaZPOQzB6LgzespevqKOM2SRE6r5627BhWsFOtm0OQQS0adbw35Gsmt3mxPVE"
+            crossorigin="anonymous"></script>
+    <script defer src="/html/common.js"></script>
+    {{template "scripts"}}
+</head>
+<body>
+    <header>
+        <h1>Rainy App</h1>
+        <nav>
+            <a href="/">Yearly</a>
+            <a href="/yearcomp/">Y v Y</a>
+            <a href="/yearprogress/">Year Progress</a>
+            <a href="/monthly/">Monthly</a>
+            <a href="/monthcomp/">M vs M</a>
+            <a href="/quarterly/">Quarterly</a>
+            <a href="/quartercomp/">Q v Q</a>
+            <a href="/halfyear/">Half Year</a>
+            <a href="/halfyearcomp/">H v H</a>
+        </nav>
+    </header>
+    <h2>{{template "title"}}</h2>
+    <pre id="chart-data" hidden>{{.Data}}</pre>
+    <div>
+        <canvas id="chart"></canvas>
+    </div>
+</body>
+</html>
+{{end}}
