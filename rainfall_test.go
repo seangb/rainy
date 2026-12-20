@@ -173,15 +173,15 @@ func TestPeriodTotalsMonthLabels(t *testing.T) {
 
 func TestPageTemplatesRender(t *testing.T) {
 	pages := map[string]string{
-		"html/index.html":        "/html/yearchart.js",
-		"html/yearcomp.html":     "/html/yearcomp.js",
-		"html/yearprogress.html": "/html/yearprogresschart.js",
-		"html/monthly.html":      "/html/averagechart.js",
-		"html/quarterly.html":    "/html/averagechart.js",
-		"html/halfyear.html":     "/html/averagechart.js",
-		"html/monthcomp.html":    `/html/comparisonchart.js" data-period="month"`,
-		"html/quartercomp.html":  `/html/comparisonchart.js" data-period="quarter"`,
-		"html/halfyearcomp.html": `/html/comparisonchart.js" data-period="halfyear"`,
+		"html/index.html":        `src="` + assetURL("yearchart.js") + `"`,
+		"html/yearcomp.html":     `src="` + assetURL("yearcomp.js") + `"`,
+		"html/yearprogress.html": `src="` + assetURL("yearprogresschart.js") + `"`,
+		"html/monthly.html":      `src="` + assetURL("averagechart.js") + `"`,
+		"html/quarterly.html":    `src="` + assetURL("averagechart.js") + `"`,
+		"html/halfyear.html":     `src="` + assetURL("averagechart.js") + `"`,
+		"html/monthcomp.html":    `src="` + assetURL("comparisonchart.js") + `" data-period="month"`,
+		"html/quartercomp.html":  `src="` + assetURL("comparisonchart.js") + `" data-period="quarter"`,
+		"html/halfyearcomp.html": `src="` + assetURL("comparisonchart.js") + `" data-period="halfyear"`,
 	}
 	for page, script := range pages {
 		rec := httptest.NewRecorder()
@@ -191,10 +191,15 @@ func TestPageTemplatesRender(t *testing.T) {
 			t.Errorf("%s: status %d: %s", page, rec.Code, body)
 			continue
 		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
+			t.Errorf("%s: Cache-Control %q, want no-cache", page, cc)
+		}
 		for _, want := range []string{
 			`<nav>`,
 			`<pre id="chart-data" hidden>[{&#34;Period&#34;:&#34;2024&#34;,&#34;TotalMM&#34;:1.5}]</pre>`,
 			`<canvas id="chart">`,
+			`href="` + assetURL("rainy.css") + `"`,
+			`src="` + assetURL("common.js") + `"`,
 			script,
 		} {
 			if !strings.Contains(body, want) {
@@ -204,6 +209,43 @@ func TestPageTemplatesRender(t *testing.T) {
 	}
 }
 
+func TestAssetURLChangesWithContent(t *testing.T) {
+	for _, name := range []string{"rainy.css", "common.js", "yearchart.js"} {
+		url := assetURL(name)
+		if !strings.HasPrefix(url, "/html/"+name+"?v=") || len(url) != len("/html/"+name+"?v=")+8 {
+			t.Errorf("assetURL(%q) = %q, want /html/%s?v=<8 hex digits>", name, url, name)
+		}
+	}
+	if a, b := assetURL("common.js"), assetURL("yearchart.js"); a[strings.Index(a, "?"):] == b[strings.Index(b, "?"):] {
+		t.Errorf("different files got the same version: %s, %s", a, b)
+	}
+
+	// A file that changes must get a new URL
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "html"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wd, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(wd)
+	write := func(content string) {
+		if err := os.WriteFile(filepath.Join("html", "x.js"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("one")
+	first := assetURL("x.js")
+	write("two")
+	if second := assetURL("x.js"); second == first {
+		t.Errorf("URL did not change when the file changed: %s", first)
+	}
+	// A missing file still gets a usable, unversioned URL
+	if got := assetURL("missing.js"); got != "/html/missing.js" {
+		t.Errorf("assetURL(missing) = %q", got)
+	}
+}
 func TestRoutes(t *testing.T) {
 	router := newRouter(".")
 	cases := []struct {
@@ -256,5 +298,26 @@ func TestStaticFilesOnlyUnderHTML(t *testing.T) {
 		if rec.Code != want {
 			t.Errorf("GET %s: status %d, want %d", path, rec.Code, want)
 		}
+		if want == http.StatusOK && rec.Header().Get("Cache-Control") != "no-cache" {
+			t.Errorf("GET %s: Cache-Control %q, want no-cache", path, rec.Header().Get("Cache-Control"))
+		}
+	}
+}
+
+func TestNavLabels(t *testing.T) {
+	rec := httptest.NewRecorder()
+	renderJSON(rec, "html/index.html", []LabelledNumber{})
+	// The labels and order the app has always used
+	want := `<a href="/">Yearly</a>
+            <a href="/yearcomp/">Y v Y</a>
+            <a href="/yearprogress/">Year Progress</a>
+            <a href="/monthly/">Monthly</a>
+            <a href="/monthcomp/">M vs M</a>
+            <a href="/quarterly/">Quarterly</a>
+            <a href="/quartercomp/">Q vs Q</a>
+            <a href="/halfyear/">Half Year</a>
+            <a href="/halfyearcomp/">H vs H</a>`
+	if !strings.Contains(rec.Body.String(), want) {
+		t.Errorf("nav doesn't match the expected links:\n%s", rec.Body.String())
 	}
 }

@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"sync"
@@ -165,6 +168,21 @@ func loadData(w http.ResponseWriter) (*RainfallData, bool) {
 // renderJSON marshals payload to JSON and renders it into the named template
 // as .Data. The page is rendered into a buffer first so that any error can
 // still be reported with a 500 status.
+// assetURL returns the URL for a static file in html/, with a version
+// parameter derived from the file's contents (e.g. /html/common.js?v=1a2b3c4d).
+// When a file changes its URL changes too, so browsers fetch the new copy
+// instead of reusing a stale cached one.
+func assetURL(name string) string {
+	url := "/html/" + name
+	content, err := os.ReadFile(filepath.Join("html", name))
+	if err != nil {
+		log.Printf("Warning: cannot read static file %s for versioning: %v", name, err)
+		return url
+	}
+	sum := sha256.Sum256(content)
+	return url + "?v=" + hex.EncodeToString(sum[:4])
+}
+
 func renderJSON(w http.ResponseWriter, templateFile string, payload any) {
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
@@ -173,7 +191,9 @@ func renderJSON(w http.ResponseWriter, templateFile string, payload any) {
 		return
 	}
 	// Each page template defines "title" and "scripts" blocks for the shared layout
-	t, err := template.ParseFiles(layoutTemplate, templateFile)
+	t, err := template.New(filepath.Base(layoutTemplate)).
+		Funcs(template.FuncMap{"asset": assetURL}).
+		ParseFiles(layoutTemplate, templateFile)
 	if err != nil {
 		log.Printf("Error parsing template %s: %v", templateFile, err)
 		http.Error(w, "Failed to parse template", http.StatusInternalServerError)
@@ -186,6 +206,7 @@ func renderJSON(w http.ResponseWriter, templateFile string, payload any) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
 	if _, err := buf.WriteTo(w); err != nil {
 		log.Printf("Error writing response for %s: %v", templateFile, err)
 	}
@@ -467,12 +488,21 @@ func YearProgressHandler(w http.ResponseWriter, r *http.Request) {
 	renderJSON(w, "html/yearprogress.html", yearlyProgressSlice)
 }
 
+// noCache makes browsers check with the server before reusing a cached
+// response. Unchanged files are answered with a cheap 304 Not Modified.
+func noCache(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		h.ServeHTTP(w, r)
+	})
+}
+
 // newRouter returns the app's routes. Static files under /html/ are served
 // from the html directory inside dir.
 func newRouter(dir string) *mux.Router {
 	// StrictSlash redirects e.g. /monthly to /monthly/ rather than returning 404
 	r := mux.NewRouter().StrictSlash(true)
-	r.PathPrefix("/html/").Handler(http.StripPrefix("/", http.FileServer(http.Dir(dir))))
+	r.PathPrefix("/html/").Handler(noCache(http.StripPrefix("/", http.FileServer(http.Dir(dir)))))
 	r.HandleFunc("/", StartHandler)
 	r.HandleFunc("/yearcomp/", YearCompHandler)
 	r.HandleFunc("/yearprogress/", YearProgressHandler)

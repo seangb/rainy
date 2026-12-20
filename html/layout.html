@@ -4,11 +4,11 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{template "title"}} – Rainy App</title>
-    <link rel="stylesheet" href="/html/rainy.css">
+    <link rel="stylesheet" href="{{asset "rainy.css"}}">
     <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.min.js"
             integrity="sha384-15+MaZPOQzB6LgzespevqKOM2SRE6r5627BhWsFOtm0OQQS0adbw35Gsmt3mxPVE"
             crossorigin="anonymous"></script>
-    <script defer src="/html/common.js"></script>
+    <script defer src="{{asset "common.js"}}"></script>
     {{template "scripts"}}
 </head>
 <body>
@@ -21,9 +21,9 @@
             <a href="/monthly/">Monthly</a>
             <a href="/monthcomp/">M vs M</a>
             <a href="/quarterly/">Quarterly</a>
-            <a href="/quartercomp/">Q v Q</a>
+            <a href="/quartercomp/">Q vs Q</a>
             <a href="/halfyear/">Half Year</a>
-            <a href="/halfyearcomp/">H v H</a>
+            <a href="/halfyearcomp/">H vs H</a>
         </nav>
     </header>
     <h2>{{template "title"}}</h2>
