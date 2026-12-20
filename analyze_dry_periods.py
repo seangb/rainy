@@ -70,16 +70,16 @@ def find_dry_periods(data: dict, include_to_today: bool = True, min_rainfall: fl
         last_rain = all_dates[-1]
         today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
         
-        # Only add if today is after the last rain
+        # Only add if today is after the last rain. The ongoing period runs
+        # from the day after the last rain up to and including today.
         if today > last_rain:
-            gap_days = (today - last_rain).days - 1
-            if gap_days > 0:
-                start_date = last_rain + timedelta(days=1)
-                dry_periods.append((
-                    start_date.strftime('%Y-%m-%d'),
-                    today.strftime('%Y-%m-%d'),
-                    gap_days
-                ))
+            gap_days = (today - last_rain).days
+            start_date = last_rain + timedelta(days=1)
+            dry_periods.append((
+                start_date.strftime('%Y-%m-%d'),
+                today.strftime('%Y-%m-%d'),
+                gap_days
+            ))
     
     return dry_periods
 
