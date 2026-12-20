@@ -77,7 +77,10 @@ withChartData((periodTotals, ctx) => {
             label: 'Total',
             data: totals.map(item => item.TotalMM),
             backgroundColor: labels.map(barColor),
-            borderWidth: 1
+            borderWidth: 1,
+            // Draw periods with no rain (0mm) as a short stub instead of
+            // nothing, so they are visible and can be hovered
+            minBarLength: 3
           }
         ]
       },
