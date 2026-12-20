@@ -281,6 +281,42 @@ func halfYearBucket(m time.Month) string {
 	return "H2"
 }
 
+// periodTotals returns the total rainfall for every occurrence of each period
+// (e.g. "2024-Q3"), sorted from lowest to highest. Periods with no rain are
+// included as 0mm for every year in the dataset, up to and including the
+// period that contains now; later periods are left out.
+func periodTotals(data *RainfallData, now time.Time, bucket func(time.Month) string) []LabelledNumber {
+	nowYear, nowMonth := now.Year(), now.Month()
+	totals := make(map[string]float64)
+	for _, year := range data.Years {
+		if year > nowYear {
+			continue
+		}
+		for m := time.January; m <= time.December; m++ {
+			if year == nowYear && m > nowMonth {
+				break
+			}
+			totals[fmt.Sprintf("%04d-%s", year, bucket(m))] = 0.0
+		}
+	}
+	for _, record := range data.Records {
+		totals[fmt.Sprintf("%04d-%s", record.Date.Year(), bucket(record.Date.Month()))] += record.RainfallMM
+	}
+
+	result := make([]LabelledNumber, 0, len(totals))
+	for period, total := range totals {
+		result = append(result, LabelledNumber{Period: period, TotalMM: total})
+	}
+	// Sort by total, breaking ties by period so the order is stable between requests
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].TotalMM != result[j].TotalMM {
+			return result[i].TotalMM < result[j].TotalMM
+		}
+		return result[i].Period < result[j].Period
+	})
+	return result
+}
+
 func StartHandler(w http.ResponseWriter, r *http.Request) {
 	data, ok := loadData(w)
 	if !ok {
@@ -304,54 +340,13 @@ func MonthlyData(w http.ResponseWriter, r *http.Request) {
 	renderJSON(w, "html/monthly.html", periodAverages(data, time.Now(), monthBucket))
 }
 
+// MonthVMonthHandler ranks the total for every month (e.g. 2024-06) from lowest to highest.
 func MonthVMonthHandler(w http.ResponseWriter, r *http.Request) {
-	// This handler gets the totals for every month (YYYY-MM) and sorts them from lowest to highest so they can be compared
 	data, ok := loadData(w)
 	if !ok {
 		return
 	}
-
-	// Get the set of monthly rainfall totals
-	monthlyTotals := make(map[string]float64)
-
-	// Get current year and month
-	now := time.Now()
-	currentYear := now.Year()
-	currentMonth := int(now.Month())
-
-	// Initialize all months from all years in the dataset (including those with 0 rainfall)
-	for _, year := range data.Years {
-		// Determine the last month to include for this year
-		lastMonth := 12
-		if year == currentYear {
-			lastMonth = currentMonth
-		}
-		// Create entries for months up to the cutoff
-		for month := 1; month <= lastMonth; month++ {
-			monthKey := fmt.Sprintf("%04d-%02d", year, month)
-			monthlyTotals[monthKey] = 0.0
-		}
-	}
-
-	// Now sum up the actual rainfall for each month
-	for _, record := range data.Records {
-		monthKey := record.Date.Format("2006-01") // Format as YYYY-MM
-		monthlyTotals[monthKey] += record.RainfallMM
-	}
-
-	// Convert the map to a slice for sorting
-	monthlyTotalsSlice := make([]LabelledNumber, 0, len(monthlyTotals))
-	for month, total := range monthlyTotals {
-		monthlyTotalsSlice = append(monthlyTotalsSlice, LabelledNumber{
-			Period:  month,
-			TotalMM: total,
-		})
-	}
-	// Sort the slice by total rainfall in ascending order
-	sort.Slice(monthlyTotalsSlice, func(i, j int) bool {
-		return monthlyTotalsSlice[i].TotalMM < monthlyTotalsSlice[j].TotalMM
-	})
-	renderJSON(w, "html/monthcomp.html", monthlyTotalsSlice)
+	renderJSON(w, "html/monthcomp.html", periodTotals(data, time.Now(), monthBucket))
 }
 
 // QuarterlyData compares the average rainfall for each quarter (Jan-Mar,
@@ -365,31 +360,13 @@ func QuarterlyData(w http.ResponseWriter, r *http.Request) {
 	renderJSON(w, "html/quarterly.html", periodAverages(data, time.Now(), quarterBucket))
 }
 
-// This handler gets the totals for every quarter (2004-Q1, 2004-Q2 etc.) and sorts them from lowest to highest so they can be compared
+// QuarterVQuarterHandler ranks the total for every quarter (e.g. 2024-Q3) from lowest to highest.
 func QuarterVQuarterHandler(w http.ResponseWriter, r *http.Request) {
 	data, ok := loadData(w)
 	if !ok {
 		return
 	}
-	// Get the set of quarterly rainfall totals
-	quarterlyTotals := make(map[string]float64)
-	for _, record := range data.Records {
-		quarter := fmt.Sprintf("%d-%s", record.Date.Year(), quarterBucket(record.Date.Month()))
-		quarterlyTotals[quarter] += record.RainfallMM
-	}
-	// Convert the map to a slice for sorting
-	quarterlyTotalsSlice := make([]LabelledNumber, 0, len(quarterlyTotals))
-	for quarter, total := range quarterlyTotals {
-		quarterlyTotalsSlice = append(quarterlyTotalsSlice, LabelledNumber{
-			Period:  quarter,
-			TotalMM: total,
-		})
-	}
-	// Sort the slice by total rainfall in ascending order
-	sort.Slice(quarterlyTotalsSlice, func(i, j int) bool {
-		return quarterlyTotalsSlice[i].TotalMM < quarterlyTotalsSlice[j].TotalMM
-	})
-	renderJSON(w, "html/quartercomp.html", quarterlyTotalsSlice)
+	renderJSON(w, "html/quartercomp.html", periodTotals(data, time.Now(), quarterBucket))
 }
 
 // HalfYearHandler compares the average rainfall for each half-year (H1:
@@ -403,31 +380,13 @@ func HalfYearHandler(w http.ResponseWriter, r *http.Request) {
 	renderJSON(w, "html/halfyear.html", periodAverages(data, time.Now(), halfYearBucket))
 }
 
-// HalfYearVHalfYearHandler handles the request for comparing half-year rainfall totals (e.g., 2022-H1, 2022-H2, etc.) sorted by total rainfall.
+// HalfYearVHalfYearHandler ranks the total for every half-year (e.g. 2024-H2) from lowest to highest.
 func HalfYearVHalfYearHandler(w http.ResponseWriter, r *http.Request) {
 	data, ok := loadData(w)
 	if !ok {
 		return
 	}
-	// Aggregate rainfall by half-year (H1: Jan-Jun, H2: Jul-Dec) for each year
-	halfYearTotals := make(map[string]float64)
-	for _, record := range data.Records {
-		half := fmt.Sprintf("%d-%s", record.Date.Year(), halfYearBucket(record.Date.Month()))
-		halfYearTotals[half] += record.RainfallMM
-	}
-	// Convert the map to a slice for sorting
-	halfYearTotalsSlice := make([]LabelledNumber, 0, len(halfYearTotals))
-	for half, total := range halfYearTotals {
-		halfYearTotalsSlice = append(halfYearTotalsSlice, LabelledNumber{
-			Period:  half,
-			TotalMM: total,
-		})
-	}
-	// Sort the slice by total rainfall in ascending order
-	sort.Slice(halfYearTotalsSlice, func(i, j int) bool {
-		return halfYearTotalsSlice[i].TotalMM < halfYearTotalsSlice[j].TotalMM
-	})
-	renderJSON(w, "html/halfyearcomp.html", halfYearTotalsSlice)
+	renderJSON(w, "html/halfyearcomp.html", periodTotals(data, time.Now(), halfYearBucket))
 }
 
 func YearCompHandler(w http.ResponseWriter, r *http.Request) {
@@ -469,9 +428,15 @@ func YearProgressHandler(w http.ResponseWriter, r *http.Request) {
 		rainByYear[year][record.Date.Format("2006-01-02")] += record.RainfallMM
 	}
 	now := time.Now()
-	// For each year, compute the running total from 1 Jan up to today's day-of-year
-	yearlyProgressSlice := make([]YearDailyRunningTotals, 0, len(rainByYear))
-	for year, rainByDate := range rainByYear {
+	// For each year in the dataset (including years with no rain), compute the
+	// running total from 1 Jan up to today's day-of-year. data.Years is sorted,
+	// so the result is in ascending year order.
+	yearlyProgressSlice := make([]YearDailyRunningTotals, 0, len(data.Years))
+	for _, year := range data.Years {
+		if year > now.Year() {
+			continue
+		}
+		rainByDate := rainByYear[year] // nil for a year with no rain; lookups return 0
 		var runningTotal float64
 		var totals []LabelledNumber
 
@@ -495,10 +460,6 @@ func YearProgressHandler(w http.ResponseWriter, r *http.Request) {
 			Totals: totals,
 		})
 	}
-	// Sort years ascending
-	sort.Slice(yearlyProgressSlice, func(i, j int) bool {
-		return yearlyProgressSlice[i].Year < yearlyProgressSlice[j].Year
-	})
 	renderJSON(w, "html/yearprogress.html", yearlyProgressSlice)
 }
 

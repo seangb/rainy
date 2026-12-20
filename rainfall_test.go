@@ -123,3 +123,45 @@ func TestPeriodCompleteAtYearEnd(t *testing.T) {
 		t.Errorf("Q4: got %+v, want avg=8 last=2", ac)
 	}
 }
+
+func TestPeriodTotalsIncludesDryPeriods(t *testing.T) {
+	// testData: 2020 Q1=40 Q4=6, 2021 empty, 2022 Q1=17; now is Feb 2022.
+	got := periodTotals(mustParse(t, testData), testNow, quarterBucket)
+
+	totals := make(map[string]float64, len(got))
+	for _, p := range got {
+		totals[p.Period] = p.TotalMM
+	}
+	// 4 quarters in each of 2020 and 2021, plus 2022-Q1 (in progress); no later 2022 quarters
+	if len(got) != 9 {
+		t.Fatalf("got %d periods %v, want 9", len(got), got)
+	}
+	want := map[string]float64{"2020-Q1": 40, "2020-Q2": 0, "2020-Q4": 6, "2021-Q3": 0, "2022-Q1": 17}
+	for period, total := range want {
+		if v, ok := totals[period]; !ok || !approx(v, total) {
+			t.Errorf("%s: got %v (present=%v), want %v", period, v, ok, total)
+		}
+	}
+	if _, ok := totals["2022-Q2"]; ok {
+		t.Errorf("2022-Q2 hasn't started yet and should be left out")
+	}
+	// Ascending by total, ties broken by period
+	for i := 1; i < len(got); i++ {
+		a, b := got[i-1], got[i]
+		if a.TotalMM > b.TotalMM || (a.TotalMM == b.TotalMM && a.Period > b.Period) {
+			t.Fatalf("not sorted at %d: %v then %v", i, a, b)
+		}
+	}
+}
+
+func TestPeriodTotalsMonthLabels(t *testing.T) {
+	got := periodTotals(mustParse(t, testData), testNow, monthBucket)
+	// 12 months in each of 2020 and 2021, plus Jan and Feb 2022
+	if len(got) != 26 {
+		t.Fatalf("got %d months, want 26", len(got))
+	}
+	last := got[len(got)-1]
+	if last.Period != "2020-01" || !approx(last.TotalMM, 30) {
+		t.Errorf("wettest month = %+v, want 2020-01 30mm", last)
+	}
+}
